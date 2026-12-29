@@ -683,6 +683,8 @@ class MainWindow(QMainWindow):
                 self._read_ahead(reader, ask=True)
             else:
                 self.start_translation(ask=False)
+        if self.settings.translation_enabled:  # never a consent prompt for opening a paper
+            reader.auto_extract()
 
     # -- tabs --------------------------------------------------------------------------
 

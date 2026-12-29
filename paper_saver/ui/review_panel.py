@@ -26,8 +26,10 @@ from PySide6.QtCore import Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QDesktopServices, QGuiApplication
 from PySide6.QtWidgets import (
     QButtonGroup,
+    QCheckBox,
     QFileDialog,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
     QMenu,
     QMessageBox,
@@ -39,6 +41,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from ..config import Settings
+from ..core.extract import EXTRACT_KINDS, GROUPS
 from ..core.review import KINDS, MODES, ReviewDoc, ReviewStore, plain_citations
 from ..pdf.text import MATERIAL_SUFFIXES
 from ..render.review import LINK_STYLE, review_html
@@ -47,7 +51,7 @@ from .live_markdown import LiveMarkdownEdit
 __all__ = ["ReviewPanel"]
 
 #: Each kind with its object particle, for sentences that need one.
-_OBJECT = {"one_page": "한 장 요약을", "cornell": "코넬 노트를"}
+_OBJECT = {"one_page": "한 장 요약을", "cornell": "코넬 노트를", "extract": "핵심 추출(상세)을", "extract_quick": "핵심 추출(Quick)을"}
 #: What each document is, in each mode.
 _ABOUT = {
     ("one_page", "paper"): "<b>논문 모드</b> · 논문 전체를 A4 한 장 분량의 리뷰로 정리합니다: 한 줄 요약, 문제와 동기, "
@@ -60,6 +64,14 @@ _ABOUT = {
     ("cornell", "lecture"): "<b>강의 모드</b> · 강의 흐름대로 <b>단서</b>(답이 하나로 정해지는 시험 문제형 질문) · "
     "<b>노트</b>(규칙·조건·차이·수치) · <b>요약</b>. 교수님이 오래 설명하고 반복한 곳에 비중을 둡니다.",
 }
+_ABOUT_EXTRACT = {
+    "extract_quick": "<b>Quick</b> · 열 항목으로 빠르게 파악합니다: TL;DR, Problem, Motivation, Gap, Method, Evaluation, "
+    "Findings, Contribution, Critique, Relevance.",
+    "extract": "<b>상세</b> · 범용 논문 분석 템플릿 21개 항목(서지 정보부터 비평, 내 연구에 적용까지)과, 연구 유형"
+    "(HCI · AI/ML)에 맞춘 방법론 세부 10개 항목으로 정리합니다.",
+}
+#: The two depths of 핵심 추출, on their buttons.
+_DEPTHS = {"extract_quick": "Quick", "extract": "상세"}
 _READ_HINT = "항목·단서·제목을 누르면 근거가 된 원문 문장이 옆 창의 PDF에 표시됩니다."
 _EDIT_HINT = (
     "Markdown으로 고칩니다 · 자동 저장 · Ctrl+클릭: p.N 링크의 원문 문장 보기 · "
@@ -92,6 +104,10 @@ class ReviewPanel(QWidget):
     documentChanged = Signal(str)
     #: The reader chose 강의 모드 ("lecture") or 논문 모드 ("paper").
     modeChosen = Signal(str)
+    #: The reader chose Quick or 상세: the kind. Its evidence is what the pages mark.
+    extractChosen = Signal(str)
+    #: The marks of 핵심 추출 were turned on or off.
+    marksToggled = Signal(bool)
 
     def __init__(
         self,
@@ -100,9 +116,11 @@ class ReviewPanel(QWidget):
         *,
         transcripts: Callable[[], list[tuple[str, str]]] | None = None,
         default_mode: Callable[[], str] | None = None,
+        settings: Settings | None = None,
     ) -> None:
         super().__init__(parent)
         self.store = store
+        self.settings = settings
         #: The registered STT files as (name, file), in lecture order.
         self._transcripts = transcripts or (lambda: [])
         #: The mode until the reader chooses one: what the PDF looks like.
@@ -161,8 +179,20 @@ class ReviewPanel(QWidget):
             button.clicked.connect(lambda _=False, m=mode: self.choose_mode(m))
             group.addButton(button)
             self.mode_buttons[mode] = button
+        # Quick | 상세: how far 핵심 추출 goes. Each is a document of its own.
+        self.depth_buttons: dict[str, QPushButton] = {}
+        depths = QButtonGroup(self)
+        for kind, label in _DEPTHS.items():
+            button = QPushButton(label)
+            button.setCheckable(True)
+            button.setObjectName("modeButton")
+            button.clicked.connect(lambda _=False, k=kind: self.choose_depth(k))
+            depths.addButton(button)
+            self.depth_buttons[kind] = button
         head = QHBoxLayout()
         head.setSpacing(4)
+        for button in self.depth_buttons.values():
+            head.addWidget(button)
         for button in self.mode_buttons.values():
             head.addWidget(button)
         head.addStretch(1)
@@ -170,6 +200,38 @@ class ReviewPanel(QWidget):
         head.addWidget(self.edit_button)
         head.addWidget(self.more)
         self.info.setWordWrap(True)
+
+        # What only 핵심 추출 has: its marks on the page and what they mean, the
+        # reader's own research, and making it for every paper opened.
+        self.marks_box = QCheckBox("원문에 하이라이트")
+        self.marks_box.setToolTip("항목의 근거 문장을 원문과 번역에 항목별 색으로 칠합니다. 직접 칠한 형광펜은 그대로 둡니다.")
+        self.marks_box.toggled.connect(self._toggle_marks)
+        self.auto_box = QCheckBox("논문을 열면 자동 추출")
+        self.auto_box.setToolTip(
+            "아직 추출하지 않은 논문을 열면 바로 핵심 추출을 시작합니다. 논문마다 ChatGPT 사용량이 듭니다.\n"
+            "강의 슬라이드는 자동으로 하지 않습니다."
+        )
+        self.auto_box.toggled.connect(lambda on: self._set("auto_extract", on))
+        self.research_button = QToolButton()
+        self.research_button.clicked.connect(self._ask_research)
+        self.legend = QLabel()
+        self.legend.setTextFormat(Qt.TextFormat.RichText)
+        self.legend.setWordWrap(True)
+        self.legend.setText(" &nbsp;".join(
+            f'<span style="background-color:{color}">&nbsp;&nbsp;&nbsp;</span>&nbsp;{name.replace(" ", "&nbsp;")}'
+            for name, color in GROUPS.values()
+        ))
+        self.extract_bar = QWidget()
+        options = QHBoxLayout()
+        options.setSpacing(10)
+        for widget in (self.marks_box, self.auto_box, self.research_button):
+            options.addWidget(widget)
+        options.addStretch(1)
+        bar_layout = QVBoxLayout(self.extract_bar)
+        bar_layout.setContentsMargins(0, 0, 0, 0)
+        bar_layout.setSpacing(4)
+        bar_layout.addLayout(options)
+        bar_layout.addWidget(self.legend)
 
         self.error = QLabel()
         self.error.setObjectName("quizError")
@@ -217,6 +279,7 @@ class ReviewPanel(QWidget):
         layout.setContentsMargins(10, 8, 10, 6)
         layout.setSpacing(6)
         layout.addLayout(head)
+        layout.addWidget(self.extract_bar)
         layout.addWidget(self.info)
         layout.addWidget(self.error)
         layout.addWidget(self.stack, 1)
@@ -245,9 +308,18 @@ class ReviewPanel(QWidget):
         self.info.setText(self._info(doc) if shown else "")
         self.info.setVisible(shown)
         mode = self.mode
+        extract = kind in EXTRACT_KINDS
         for name, button in self.mode_buttons.items():
             button.setChecked(name == mode)
             button.setEnabled(not busy)
+            button.setVisible(not extract)
+        for name, button in self.depth_buttons.items():
+            button.setChecked(name == kind)
+            button.setVisible(extract)
+        self.extract_bar.setVisible(extract)
+        if extract:
+            self._sync_extract_bar()
+        self.stt_button.setVisible(not extract)
         count = len(self._transcripts())
         self.stt_button.setText(f"🎙 STT {count}개" if count else "🎙 강의 STT")
         self.stt_button.setEnabled(not busy)
@@ -275,6 +347,15 @@ class ReviewPanel(QWidget):
                 "그동안 다른 탭이나 번역을 봐도 됩니다.</p>"
             )
             self.make_button.setText("중지")
+        elif kind in EXTRACT_KINDS:
+            self.lead.setText(
+                f"<p style='font-size:12pt'><b>핵심 추출</b></p><p>{_ABOUT_EXTRACT[kind]}</p>"
+                "<p>항목마다 근거가 된 문장을 찾아 <b>원문 PDF에 항목별 색으로 하이라이트</b>합니다. 항목을 누르면 그 문장으로 "
+                "이동하고, 칠해진 문장에 마우스를 올려 두면 어느 항목인지 보입니다.</p>"
+                "<p style='color:#80868b; font-size:9pt'>PDF의 글 전체(쪽 번호와 참고문헌 목록 제외)와 적어 둔 '내 연구'가 "
+                "Codex를 통해 OpenAI로 전송됩니다. 결과는 이 논문 폴더에 저장됩니다.</p>"
+            )
+            self.make_button.setText(f"{KINDS[kind]} 시작")
         else:
             heard = self._transcripts()
             spoken = (
@@ -300,6 +381,8 @@ class ReviewPanel(QWidget):
         parts = []
         if doc.generated:
             parts.append(f"{_when(doc.generated)} 생성")
+        if doc.kind in EXTRACT_KINDS:  # neither a mode nor the STT has a say in it
+            return " · ".join([*parts, *filter(None, [doc.model, "편집함" if doc.edited else ""])])
         if doc.mode in MODES:
             parts.append(MODES[doc.mode] if doc.mode == self.mode else f"{MODES[doc.mode]}로 만듦 → 다시 만들기로 반영")
         if doc.model:
@@ -329,6 +412,47 @@ class ReviewPanel(QWidget):
         self.store.set_mode(mode)
         self.refresh()
         self.modeChosen.emit(mode)
+
+    # -- 핵심 추출 (§4d.5) -------------------------------------------------------------------
+
+    def _get(self, key: str, default: object) -> object:
+        return self.settings.get(key, default) if self.settings is not None else default
+
+    def _set(self, key: str, value: object) -> None:
+        if self.settings is not None:
+            self.settings.set(key, value)
+
+    def _sync_extract_bar(self) -> None:
+        for box, key, default in ((self.marks_box, "extract_marks", True), (self.auto_box, "auto_extract", False)):
+            box.blockSignals(True)
+            box.setChecked(bool(self._get(key, default)))
+            box.blockSignals(False)
+        research = str(self._get("my_research", "") or "")
+        self.research_button.setText("내 연구 ✓" if research else "내 연구 적기…")
+        self.research_button.setToolTip(
+            (f"{research}\n\n" if research else "")
+            + "내 연구 주제를 적어 두면 '내 연구와의 관련성·적용' 항목을 그 연구에 맞춰 씁니다. (다음에 만들 때부터)"
+        )
+
+    def choose_depth(self, kind: str) -> None:
+        self.set_kind(kind)
+        self.refresh()
+        self._set("extract_kind", kind)
+        self.store.set_extract_kind(kind)
+        self.extractChosen.emit(kind)
+
+    def _toggle_marks(self, on: bool) -> None:
+        self._set("extract_marks", on)
+        self.marksToggled.emit(on)
+
+    def _ask_research(self) -> None:
+        text, ok = QInputDialog.getMultiLineText(
+            self, "내 연구", "내 연구 주제나 관심사를 적어 주세요. 핵심 추출을 만들 때 OpenAI로 함께 전송됩니다.\n비워 두면 보내지 않습니다.",
+            str(self._get("my_research", "") or ""),
+        )
+        if ok:
+            self._set("my_research", " ".join(text.split()))
+            self._sync_extract_bar()
 
     # -- the lecture's STT ---------------------------------------------------------------
 

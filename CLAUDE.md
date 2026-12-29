@@ -217,6 +217,19 @@ quiz questions the result answers, on a lecture the prompt was not written
 against (`quiz_reference/`; OS06: 6.5/12 with the paper template, 11/12 in
 강의 모드; OS08: 8.5/14 and 13/14).
 
+§4d.5 핵심 추출 takes a paper apart into a fixed template (`core/extract.py`):
+상세, 21 items plus ten methodology details read by the kind of study (HCI or
+AI/ML), or Quick, ten items. Every item is required of GPT and one the paper
+does not answer says so. Each depth is a document of its own; the one chosen
+for the paper marks its evidence on the pages, one colour per group of items,
+the item's name in the tooltip. The marks are read from the document's
+citations and kept nowhere else: they are never written into
+`highlights.json`, the reader's own pen wins over them, and judgements
+("(평가)", Critical Review, 내 연구) mark nothing. 강의/논문 모드 and the STT do
+not apply. "내 연구" is what the reader wrote about their research, sent only
+with these. Off by default, "논문을 열면 자동 추출" runs it on opening a paper
+that has none; never for slides, never with a consent prompt.
+
 §4d.3 A document is Markdown the reader may edit, in the note's editor, saved
 as it is typed into `review.json`. Its citations are `[p.3](ref:<sentence
 ids>)` links: Ctrl+click follows one while editing, and a sentence's menu puts
@@ -285,7 +298,7 @@ the whole paper.
         chat_files/         files attached to the conversation, with their text
         quiz.json           slide quizzes, answers, the list of quiz materials
         quiz/materials/     the STT and style references, copied in, with their text
-        review.json         the one-page review and Cornell notes, as Markdown,
+        review.json         the one-page review, Cornell notes and 핵심 추출, as Markdown,
                             and the text of each sentence they cite
         note.md, assets/    the Markdown note, until the reader moves it
         exports/

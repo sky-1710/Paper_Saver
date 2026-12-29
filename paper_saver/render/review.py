@@ -22,6 +22,7 @@ import html
 import re
 from dataclasses import dataclass
 
+from ..core.extract import EXTRACT_KINDS, GROUPS, item_of
 from ..core.review import refs_in, split_citations
 from .live_markdown import inline_html
 
@@ -109,13 +110,15 @@ class _Drawer:
             out.append(self.link(segment.refs, f"{inner}{'&nbsp;' if inner else ''}{chip}"))
         return " ".join(out)
 
-    def heading(self, line: _Line, refs: list[str]) -> str:
+    def heading(self, line: _Line, refs: list[str], swatch: str = "") -> str:
         if line.level == 1:
             return f'<p style="font-size:15pt; font-weight:700; margin-bottom:6px">{self.inline(line.text)}</p>'
         size = {2: "11.5pt", 3: "10.5pt"}.get(line.level, "10pt")
         text = self.inline(line.text)
         if refs and not refs_in(line.text):
             text = self.link(refs, text, _HEAD_COLOR)
+        if swatch:
+            text = f'<span style="background-color:{swatch}">&nbsp;&nbsp;&nbsp;</span>&nbsp;{text}'
         return (
             f'<p style="font-size:{size}; font-weight:700; color:{_HEAD_COLOR}; '
             f'margin-top:12px; margin-bottom:3px">{text}</p>'
@@ -204,7 +207,7 @@ class _Drawer:
 def review_html(markdown: str, kind: str, *, active: int = -1) -> tuple[str, list[list[str]]]:
     """The document as HTML, and the sentence ids of each ``seg:N`` link.
 
-    ``kind`` is "one_page" or "cornell"; ``active`` is the link drawn as the
+    ``kind`` is a key of ``core.review.KINDS``; ``active`` is the link drawn as the
     one last clicked.
     """
     lines = _parse(markdown)
@@ -232,7 +235,10 @@ def review_html(markdown: str, kind: str, *, active: int = -1) -> tuple[str, lis
             index = end
             continue
         section = lines[index + 1 : _next_heading(lines, index, level=line.level)]
-        out.append(drawer.heading(line, refs_in("\n".join(item.text for item in section))))
+        # A 핵심 추출 heading shows the colour its sentences have on the page.
+        found = item_of(line.text) if kind in EXTRACT_KINDS else None
+        swatch = GROUPS[found.group][1] if found is not None and found.group else ""
+        out.append(drawer.heading(line, refs_in("\n".join(item.text for item in section)), swatch))
         out.append(drawer.blocks(lines[index + 1 : end]))
         index = end
     return "".join(out), drawer.segments

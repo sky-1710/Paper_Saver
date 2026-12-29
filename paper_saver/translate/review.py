@@ -39,6 +39,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
+from ..core.extract import EXTRACT_KINDS, METHOD, METHOD_TYPES, Item, template
 from ..core.lecture import (
     align_transcript,
     combine_transcripts,
@@ -86,6 +87,8 @@ class ReviewRequest:
     terms: tuple[tuple[str, int, int], ...] = ()
     #: The professor's earlier quizzes (quiz tab, ③): what kind of detail is asked.
     styles: str = ""
+    #: What the reader works on, in their words (핵심 추출 only).
+    research: str = ""
 
 
 #: One point and the sentences it rests on. Strict-mode rules apply: every
@@ -96,6 +99,16 @@ _POINT: dict[str, Any] = {
     "required": ["text", "sources"],
     "properties": {"text": {"type": "string"}, "sources": {"type": "array", "items": {"type": "integer"}}},
 }
+
+def _items_schema(items: tuple[Item, ...]) -> dict[str, Any]:
+    """Every item of a template required, so none can be left out unsaid."""
+    return {
+        "type": "object",
+        "additionalProperties": False,
+        "required": [item.key for item in items],
+        "properties": {item.key: {"type": "array", "items": _POINT} for item in items},
+    }
+
 
 SCHEMAS: dict[str, dict[str, Any]] = {
     "one_page": {
@@ -131,6 +144,22 @@ SCHEMAS: dict[str, dict[str, Any]] = {
             },
             "summary": {"type": "array", "items": _POINT},
         },
+    },
+    "extract": {
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["items", "study_type", "method_detail"],
+        "properties": {
+            "items": _items_schema(template("extract")),
+            "study_type": {"type": "string", "enum": list(METHOD_TYPES)},
+            "method_detail": _items_schema(METHOD),
+        },
+    },
+    "extract_quick": {
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["items"],
+        "properties": {"items": _items_schema(template("extract_quick"))},
     },
 }
 
@@ -241,7 +270,58 @@ _LECTURE_CORNELL = """[쓸 문서: 코넬 노트 — 강의, 시험 대비]
  "summary": [{"text": "...", "sources": [2]}, ...]}
 """
 
+_EXTRACT_RULES = """- 정해진 템플릿의 항목마다 그 질문에 답하는 내용을 본문에서 뽑아 points로 쓰세요.
+- sources가 특히 중요합니다. 그 문장들이 원문 PDF에 항목별 색으로 하이라이트됩니다. 그 항목의 답을 본문이
+  직접 말하는 문장만 고르고, 같은 문장을 여러 항목에 되풀이해 쓰지 말고 항목마다 가장 맞는 문장을 찾으세요.
+  초록만이 아니라 본문 절(서론, 방법, 실험, 논의)의 구체적인 문장을 우선하세요.
+- 본문에 답이 없는 항목은 지어내지 말고 빈 배열 []로 두세요.
+"""
+
+
+def _listed(items: tuple[Item, ...]) -> str:
+    return "\n".join(f"  - {item.key}: {item.name} — {item.question}" for item in items)
+
+
+_EXTRACT = f"""[쓸 문서: 핵심 추출 — 상세]
+논문을 아래 템플릿으로 빠짐없이 분석합니다.
+{_EXTRACT_RULES}- items: 항목마다 points 1~4개.
+{_listed(template("extract"))}
+- study_type: 연구 유형. {", ".join(f"{key}={name}" for key, name in METHOD_TYPES.items())}
+- method_detail: 방법론 세부. study_type에 맞는 쪽의 관점으로 항목마다 points 1~3개. items에 쓴 말을
+  되풀이하지 말고 더 구체적인 세부(인원, 분할 비율, 하이퍼파라미터, 검정 방법, 공개 여부)를 쓰세요.
+{_listed(METHOD)}
+
+출력 형식:
+{{"items": {{"bibliographic": [{{"text": "...", "sources": [1]}}], "background": [...], ...}},
+ "study_type": "ai_ml", "method_detail": {{"research_design": [...], ...}}}}
+"""
+
+_EXTRACT_QUICK = f"""[쓸 문서: 핵심 추출 — Quick]
+논문을 1분 안에 파악하는 요약입니다. 항목마다 points 1~2개, 하나는 한 문장으로 짧게.
+{_EXTRACT_RULES}- items:
+{_listed(template("extract_quick"))}
+
+출력 형식:
+{{"items": {{"tldr": [{{"text": "...", "sources": [3]}}], "problem": [...], ...}}}}
+"""
+
+
+def _research(request: ReviewRequest) -> str:
+    """Whose research "내 연구" is: GPT cannot know unless the reader says."""
+    if request.research.strip():
+        return (
+            f"[독자의 연구] {request.research.strip()}\n"
+            "'내 연구' 항목은 이 연구에 구체적으로 어떻게 쓰이는지로 쓰세요.\n"
+        )
+    return (
+        "[독자의 연구] 알려 주지 않았습니다. '내 연구' 항목은 독자의 연구를 안다고 가정하지 말고, 이 논문의 방법·데이터·"
+        "결과를 다른 연구에서 활용할 수 있는 지점으로 쓰세요.\n"
+    )
+
+
 _ASK = {
+    ("extract", False): _EXTRACT,
+    ("extract_quick", False): _EXTRACT_QUICK,
     ("one_page", False): _ONE_PAGE,
     ("cornell", False): _CORNELL,
     ("one_page", True): _LECTURE_ONE_PAGE,
@@ -308,6 +388,8 @@ def review_prompt(request: ReviewRequest, *, retry_reason: str = "") -> str:
             "묻는지 보고, 이 강의에서 같은 종류의 세부를 놓치지 마세요. 이 퀴즈의 내용을 문서에 옮기지는 마세요."
         )
         parts.append(f"<<<\n{styles}\n>>>\n")
+    if request.kind in EXTRACT_KINDS:
+        parts.append(_research(request))
     parts.append(_ASK[(request.kind, request.lecture)])
     if retry_reason:
         parts.append(f"직전 답은 형식 검사를 통과하지 못했습니다: {retry_reason}\n규칙을 모두 지켜 처음부터 다시 쓰세요.\n")
@@ -326,6 +408,7 @@ def review_request(
     styles: str = "",
     lecture: bool | None = None,
     until_references: bool = False,
+    research: str = "",
 ) -> ReviewRequest:
     """Everything one document is asked from: the text with each page's STT
     under it, and, for a lecture, where the professor spent time and what
@@ -336,6 +419,8 @@ def review_request(
     professor's earlier quizzes, sent with a lecture only. ``lecture`` is
     the mode the reader chose; ``None`` asks :func:`default_lecture`.
     """
+    if kind in EXTRACT_KINDS:
+        lecture = False  # one template, whatever the PDF is
     if lecture is None:
         lecture = default_lecture(layout, bool(transcripts))
     spoken: dict[int, str] = {}
@@ -356,7 +441,7 @@ def review_request(
     return ReviewRequest(
         kind, title, text, numbering, {s.id: page.number for page, _, s in layout.sentences()},
         transcripts=tuple(name for name, _ in transcripts), lecture=lecture, seconds=seconds, visits=visits,
-        terms=tuple(terms), styles=styles if lecture else "",
+        terms=tuple(terms), styles=styles if lecture else "", research=research,
     )
 
 

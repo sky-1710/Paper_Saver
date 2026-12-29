@@ -75,8 +75,9 @@ from ..core.notebook import IMAGE_SUFFIXES
 from ..core.obsidian import ObsidianError, is_vocab_vault, register_word
 from ..core.project import HIGHLIGHT_COLORS, Project, WordEntry
 from ..core.quiz import QuizStore, id_prefix
+from ..core.extract import EXTRACT_KINDS, GROUPS, Item, extract_marks
 from ..core.review import KINDS as REVIEW_KINDS
-from ..core.review import ReviewStore, plain_citations, refs_in
+from ..core.review import ReviewStore, looks_like_slides, plain_citations, refs_in
 from ..pdf.document import PaperDocument
 from ..pdf.text import MaterialError, read_pages, read_paper, stray_lines
 from ..render.quiz_pdf import PLACEMENTS, quiz_pdf, slides_quiz_pdf
@@ -144,11 +145,18 @@ class _Scroll(QScrollArea):
 #: The bar above each pane: one height for both, so their pages line up (§1.3).
 PANE_HEADER_HEIGHT = 28
 #: What either pane can show, and the label of each.
-PANE_MODES = {"original": "원문", "translation": "번역 (직역)", **REVIEW_KINDS}
+#: 핵심 추출 is one choice here and two documents, Quick and 상세, in its panel.
+PANE_MODES = {
+    "original": "원문",
+    "translation": "번역 (직역)",
+    **{kind: label for kind, label in REVIEW_KINDS.items() if kind not in EXTRACT_KINDS},
+    "extract": "핵심 추출",
+}
 #: The pages, as opposed to a review in their place.
 PAGE_MODES = ("original", "translation")
 _MODE_TIPS = {
     "one_page": "GPT가 쓴 논문 한 장 요약. 항목을 누르면 근거 문장을 원문에서 보여 줍니다.",
+    "extract": "논문을 분석 템플릿 항목별로 정리하고, 근거 문장을 원문에 항목별 색으로 하이라이트합니다.",
     "cornell": "GPT가 쓴 코넬 노트(단서 · 노트 · 요약). 항목을 누르면 근거 문장을 원문에서 보여 줍니다.",
 }
 SIDES = ("left", "right")
@@ -286,13 +294,15 @@ class ReaderView(QWidget):
         self._quiz_task: BackgroundTask | None = None
         self._material_task: BackgroundTask | None = None
         self._quiz_pdf_task: BackgroundTask | None = None
+        #: What 핵심 추출 marked on the pages: sentence id -> its items.
+        self._extracted: dict[str, list[Item]] = {}
         self.review_store = ReviewStore(project.root)
         self.review_store.bind(session.layout)
         # One per pane, over the same documents.
         self.review_panels = {
             side: ReviewPanel(
                 self.review_store, transcripts=lambda: [(m.name, m.file) for m in self.quiz_store.transcripts],
-                default_mode=self._default_review_mode,
+                default_mode=self._default_review_mode, settings=settings,
             )
             for side in SIDES
         }
@@ -457,6 +467,9 @@ class ReaderView(QWidget):
             panel.before_edit = lambda _kind, o=other: o.stop_editing()
             panel.documentChanged.connect(lambda kind, o=other: o.kind == kind and o.refresh())
             panel.modeChosen.connect(lambda _mode, o=other: o.refresh())
+            panel.documentChanged.connect(lambda kind: kind in EXTRACT_KINDS and self._apply_highlights())
+            panel.extractChosen.connect(lambda kind, o=other: self._extract_chosen(kind, o))
+            panel.marksToggled.connect(lambda _on, o=other: (o.refresh(), self._apply_highlights()))
         self.evidenceLit.connect(lambda count: count or [p.clear_active() for p in self.review_panels.values()])
         self.side.currentChanged.connect(lambda _i: self.side.currentWidget() is self.quiz_panel and self._load_deck())
         # Translations arrive after a sentence is marked; shown, the list is current.
@@ -627,6 +640,11 @@ class ReaderView(QWidget):
         self.left.set_hover(sentence_id)
         self.right.set_hover(sentence_id)
         self._set_pair(sentence_id)
+        # What 핵심 추출 marked the sentence for, if the pointer rests there.
+        items = self._extracted.get(sentence_id, []) if sentence_id else []
+        tip = "핵심 추출: " + " · ".join(item.heading for item in items) if items else ""
+        for canvas in (self.left, self.right):
+            canvas.setToolTip(tip)
 
     def _set_pair(self, sentence_id: str) -> None:
         ref = self.session.sentence(sentence_id) if sentence_id else None
@@ -856,7 +874,10 @@ class ReaderView(QWidget):
 
     def _apply_highlights(self) -> None:
         marks = self.session.project.highlights
-        colors = marks.colors()
+        document = self.review_store.get(self._extract_kind()) if self.settings.get("extract_marks", True) else None
+        self._extracted = extract_marks(document.text) if document is not None else {}
+        # The reader's own pen wins over what GPT marked.
+        colors = {**{key: GROUPS[items[0].group][1] for key, items in self._extracted.items()}, **marks.colors()}
         self.left.set_highlights(colors)
         self.right.set_highlights(colors)
         for canvas in (self.left, self.right):
@@ -1643,8 +1664,33 @@ class ReaderView(QWidget):
         return "lecture" if lecture else "paper"
 
     def pane_mode(self, side: str) -> str:
-        """What a pane shows: "original", "translation", "one_page" or "cornell"."""
+        """What a pane shows: a key of :data:`PANE_MODES`."""
         return self._modes[side]
+
+    # -- 핵심 추출 (§4d.5) ----------------------------------------------------------------
+
+    def _extract_kind(self) -> str:
+        """Quick or 상세: chosen for this paper, else the one there is, else the last chosen."""
+        made = next((kind for kind in EXTRACT_KINDS if self.review_store.get(kind)), "")
+        kind = self.review_store.extract_kind or made or self.settings.get("extract_kind", "extract")
+        return kind if kind in EXTRACT_KINDS else "extract"
+
+    def _extract_chosen(self, kind: str, other: ReviewPanel) -> None:
+        """One depth at a time for the paper: the other pane and the marks follow."""
+        if other.kind in EXTRACT_KINDS:
+            other.set_kind(kind)
+        self._apply_highlights()
+
+    def auto_extract(self) -> bool:
+        """Take a newly opened paper apart, if the reader asked for that of every
+        paper. Slides are left alone: the template is a paper's."""
+        if not self.settings.get("auto_extract", False) or looks_like_slides(self.session.layout):
+            return False
+        if any(self.review_store.get(kind) for kind in EXTRACT_KINDS):
+            return False
+        self.set_pane_mode("right", "extract")
+        self.generate_review(self._extract_kind())
+        return True
 
     def set_pane_mode(self, side: str, mode: str) -> None:
         if side not in SIDES or mode not in PANE_MODES:
@@ -1654,7 +1700,7 @@ class ReaderView(QWidget):
         before = self._page_side()
         self._modes[side] = mode
         if mode not in PAGE_MODES:
-            panel.set_kind(mode)
+            panel.set_kind(self._extract_kind() if mode == "extract" else mode)
             stack.setCurrentWidget(panel)
             return
         panel.stop_editing()
@@ -1701,10 +1747,12 @@ class ReaderView(QWidget):
             return
         layout, title, store = self.session.layout, self.session.project.title, self.review_store
         pdf, deck = self.session.project.pdf_path, self._deck
-        transcripts = self.quiz_store.transcript_parts()
+        extract = kind in EXTRACT_KINDS
+        transcripts = [] if extract else self.quiz_store.transcript_parts()
+        research = str(self.settings.get("my_research", "") or "")
         names = tuple(name for name, _ in transcripts)
         styles = self.quiz_store.style_text()
-        mode = self.review_panels["left"].mode
+        mode = "" if extract else self.review_panels["left"].mode
         lecture = mode == "lecture"
 
         def work(cancel, _report):  # type: ignore[no-untyped-def]
@@ -1719,7 +1767,7 @@ class ReaderView(QWidget):
             def ask(until_references: bool = False) -> ReviewRequest:
                 return review_request(
                     kind, title, layout, strays=strays, transcripts=transcripts, slides=slides, styles=styles,
-                    lecture=lecture, until_references=until_references,
+                    lecture=lecture, until_references=until_references, research=research,
                 )
 
             request = ask()
@@ -1752,6 +1800,8 @@ class ReaderView(QWidget):
             if not self._closed:
                 for panel in self.review_panels.values():
                     panel.set_generating(kind, False)
+                if extract:
+                    self._apply_highlights()
                 self.statusMessage.emit(note or f"{REVIEW_KINDS[kind]} 완성 — 항목을 누르면 근거 문장을 원문에서 보여 줍니다.")
 
         def failed(exc: Exception) -> None:

@@ -36,6 +36,7 @@ from typing import Any
 
 from .atomic_io import read_json, write_json_atomic
 from .chat import resolve_citations
+from .extract import EXTRACT_KINDS, METHOD, METHOD_TYPES, NOT_FOUND, Item, template
 from .models import BlockKind, PaperLayout
 
 log = logging.getLogger(__name__)
@@ -58,7 +59,12 @@ __all__ = [
 ]
 
 #: The documents there are, by key, as the reader sees them named.
-KINDS = {"one_page": "한 장 요약", "cornell": "코넬 노트"}
+KINDS = {
+    "one_page": "한 장 요약",
+    "cornell": "코넬 노트",
+    "extract": "핵심 추출 (상세)",
+    "extract_quick": "핵심 추출 (Quick)",
+}
 #: How a document is written: for the exam, or as a reader's review of a paper.
 MODES = {"lecture": "강의 모드", "paper": "논문 모드"}
 #: The paper text sent, at most: a long paper without its reference list is
@@ -68,6 +74,8 @@ PAPER_CHARS = 300_000
 MAX_REFS = 6
 #: The share of points that must cite the paper for an answer to be taken.
 MIN_CITED = 0.5
+#: The share of a 핵심 추출 template that must be answered.
+MIN_ANSWERED = 0.4
 
 
 def _now() -> str:
@@ -341,6 +349,34 @@ def _heading(item: Any, key: str, where: str) -> str:
     return _norm(value).lstrip("#").strip()
 
 
+def _items_markdown(reader: _Reader, items: tuple[Item, ...], data: Any, where: str, level: str) -> tuple[list[str], int]:
+    """The template's items under their headings, and how many were answered."""
+    if not isinstance(data, dict):
+        raise ReviewFormatError(f"{where}: 객체가 아닙니다.")
+    lines: list[str] = []
+    answered = 0
+    for number, item in enumerate(items, start=1):
+        points = data.get(item.key)
+        if not isinstance(points, list):
+            raise ReviewFormatError(f"{where}: {item.key} 항목이 없습니다. 본문에 없는 내용이면 빈 배열로 두세요.")
+        read = reader.points_of(points, item.key, least=0)
+        answered += bool(read)
+        lines += [f"{level} {number}. {item.heading}", *(f"- {reader.line(p)}" for p in read or [_Point(NOT_FOUND, [])]), ""]
+    return lines, answered
+
+
+def _extract_markdown(reader: _Reader, kind: str, data: Any) -> list[str]:
+    items = template(kind)
+    lines, answered = _items_markdown(reader, items, data.get("items"), "items", "##")
+    if answered < len(items) * MIN_ANSWERED:
+        raise ReviewFormatError(f"템플릿 {len(items)}개 항목 중 {answered}개만 채워졌습니다. 본문에서 찾아 채우세요.")
+    if kind == "extract":
+        study = METHOD_TYPES.get(str(data.get("study_type")), METHOD_TYPES["other"])
+        detail, _ = _items_markdown(reader, METHOD, data.get("method_detail"), "method_detail", "###")
+        lines += [f"## Methodology 세부 — {study}", "", *detail]
+    return lines
+
+
 def review_markdown(
     kind: str,
     data: Any,
@@ -373,6 +409,8 @@ def review_markdown(
             heading = _heading(section, "heading", where)
             points = reader.points_of(section.get("points"), f"{where} points")
             lines += [f"## {heading}", *(f"- {reader.line(p)}" for p in points), ""]
+    elif kind in EXTRACT_KINDS:
+        lines += _extract_markdown(reader, kind, data)
     else:
         rows = data.get("rows")
         if not isinstance(rows, list) or len(rows) < 3:
@@ -420,6 +458,9 @@ class ReviewStore:
         self.anchors: dict[str, str] = {}
         #: The mode the reader chose for this paper; "" leaves it to the PDF.
         self.mode = ""
+        #: Which 핵심 추출 the reader looks at, "extract" or "extract_quick";
+        #: "" until they choose. Its evidence is what is marked on the pages.
+        self.extract_kind = ""
         self._load()
 
     def _load(self) -> None:
@@ -435,6 +476,8 @@ class ReviewStore:
                     self.docs[kind] = ReviewDoc(kind, item["text"], **fields, transcripts=heard)
             self.anchors = {str(k): str(v) for k, v in (data.get("anchors") or {}).items()}
             self.mode = str(data.get("mode") or "") if data.get("mode") in MODES else ""
+            if data.get("extract_kind") in EXTRACT_KINDS:
+                self.extract_kind = data["extract_kind"]
         except (OSError, ValueError, AttributeError):
             backup = self.path.with_suffix(".json.damaged")
             log.exception("Could not read %s; keeping it as %s", self.path, backup.name)
@@ -451,6 +494,7 @@ class ReviewStore:
                 "documents": {kind: {k: v for k, v in asdict(doc).items() if k != "kind"} for kind, doc in self.docs.items()},
                 "anchors": self.anchors,
                 "mode": self.mode,
+                "extract_kind": self.extract_kind,
             },
         )
 
@@ -481,6 +525,11 @@ class ReviewStore:
         """The reader's choice of mode for this paper; "" leaves it to the PDF."""
         self.mode = mode if mode in MODES else ""
         self.save()
+
+    def set_extract_kind(self, kind: str) -> None:
+        if kind in EXTRACT_KINDS and kind != self.extract_kind:
+            self.extract_kind = kind
+            self.save()
 
     def set_text(self, kind: str, text: str) -> bool:
         """The reader's edit. Returns False when nothing changed."""
